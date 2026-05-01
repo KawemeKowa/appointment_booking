@@ -6,7 +6,6 @@
 //   GET /             → status dashboard (last result, next check time)
 //   GET /check        → trigger a full live check right now
 //   GET /check?dry=1  → dry run: login + scan calendar, NO WhatsApp, NO booking
-//   GET /health       → simple 200 OK health check
 
 const http = require("http");
 const cron = require("node-cron");
