@@ -1,0 +1,17 @@
+{
+  "name": "italy-visa-checker",
+  "version": "1.0.0",
+  "description": "Automated Italian Embassy visa appointment checker and booker",
+  "private": true,
+  "engines": {
+    "node": ">=18.x"
+  },
+  "scripts": {
+    "dev": "node -e \"require('./api/check').default({headers:{},query:{}},{status:()=>({json:(d)=>console.log(d)})})\""
+  },
+  "dependencies": {
+    "@sparticuz/chromium": "^123.0.1",
+    "puppeteer-core": "^22.6.0",
+    "twilio": "^5.0.4"
+  }
+}

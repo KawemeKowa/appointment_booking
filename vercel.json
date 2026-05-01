@@ -1,0 +1,14 @@
+{
+  "crons": [
+    {
+      "path": "/api/check",
+      "schedule": "*/30 * * * *"
+    }
+  ],
+  "functions": {
+    "api/check.js": {
+      "maxDuration": 300,
+      "memory": 1024
+    }
+  }
+}
