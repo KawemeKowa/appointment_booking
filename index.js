@@ -1,7 +1,14 @@
 // index.js — Italy Visa Appointment Checker
 // Runs on Railway as a persistent Node.js process
 // Checks every 30 minutes for available slots and WhatsApps you
+//
+// HTTP Endpoints:
+//   GET /             → status dashboard (last result, next check time)
+//   GET /check        → trigger a full live check right now
+//   GET /check?dry=1  → dry run: login + scan calendar, NO WhatsApp, NO booking
+//   GET /health       → simple 200 OK health check
 
+const http = require("http");
 const cron = require("node-cron");
 const puppeteer = require("puppeteer");
 const twilio = require("twilio");
@@ -13,20 +20,15 @@ const CONFIG = {
     username: process.env.ITALY_USERNAME,
     password: process.env.ITALY_PASSWORD,
   },
-
   urls: {
     home: "https://prenotami.esteri.it/",
     calendar:
       "https://prenotami.esteri.it/BookingCalendar?selectedService=VISAS%3A%20TOURISM%2FFRIEND%20AND%20FAMILY%20VISIT%2FBUSINESS%2F%20INVITATION%2FMISSION%2FSTUDY",
   },
-
-  // Priority 1: May 5–12 (ideal — 4+ days before May 16 flight)
-  // Priority 2: May 13–14 (tight but acceptable)
   targetDates: {
     ideal: [5, 6, 7, 8, 9, 10, 11, 12],
     acceptable: [13, 14],
   },
-
   booking: {
     type: "Individual booking",
     reason: "Study",
@@ -37,46 +39,59 @@ const CONFIG = {
     notes:
       "Attending 1 week training facilitated by ICTLO and sponsored by National Pension Scheme Authority",
   },
-
   whatsapp: {
     to: `whatsapp:${process.env.WHATSAPP_TO || "+260978087633"}`,
     from: `whatsapp:${process.env.TWILIO_WHATSAPP_FROM}`,
   },
-
   autoBook: process.env.AUTO_BOOK === "true",
+  port: parseInt(process.env.PORT || "3000", 10),
 };
+
+// ─── Runtime State ────────────────────────────────────────────────────────────
+
+const STATE = {
+  running: false,
+  lastCheck: null,
+  lastResult: null,
+  totalChecks: 0,
+  startedAt: new Date().toISOString(),
+};
+
+// ─── Logging ──────────────────────────────────────────────────────────────────
+
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
 
 // ─── WhatsApp ─────────────────────────────────────────────────────────────────
 
-async function sendWhatsApp(message) {
+async function sendWhatsApp(message, dryRun = false) {
+  if (dryRun) {
+    log(`[WhatsApp] DRY RUN — message would be:\n${message}`);
+    return;
+  }
   if (!process.env.TWILIO_ACCOUNT_SID || !process.env.TWILIO_AUTH_TOKEN) {
-    console.warn("[WhatsApp] Twilio credentials missing — skipping");
+    log("[WhatsApp] ⚠️  Twilio credentials missing — skipping");
     return;
   }
   try {
-    const client = twilio(
-      process.env.TWILIO_ACCOUNT_SID,
-      process.env.TWILIO_AUTH_TOKEN
-    );
+    const client = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
     const result = await client.messages.create({
       from: CONFIG.whatsapp.from,
       to: CONFIG.whatsapp.to,
       body: message,
     });
-    console.log(`[WhatsApp] ✅ Sent. SID: ${result.sid}`);
+    log(`[WhatsApp] ✅ Sent. SID: ${result.sid}`);
   } catch (err) {
-    console.error(`[WhatsApp] ❌ Failed: ${err.message}`);
+    log(`[WhatsApp] ❌ Failed: ${err.message}`);
   }
 }
 
 // ─── Browser ──────────────────────────────────────────────────────────────────
 
 async function launchBrowser() {
-  // Use system Chromium installed by nixpacks, or fall back to puppeteer's bundled one
   const executablePath =
-    process.env.PUPPETEER_EXECUTABLE_PATH ||
-    (await puppeteer.executablePath());
-
+    process.env.PUPPETEER_EXECUTABLE_PATH || (await puppeteer.executablePath());
   return puppeteer.launch({
     executablePath,
     headless: true,
@@ -99,145 +114,117 @@ async function newPage(browser) {
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
   );
   await page.setExtraHTTPHeaders({ "Accept-Language": "en-US,en;q=0.9" });
-
-  // Auto-dismiss all native popups (OK confirmation dialogs)
   page.on("dialog", async (dialog) => {
-    console.log(`[Dialog] "${dialog.message().substring(0, 80)}"`);
+    log(`[Dialog] "${dialog.message().substring(0, 80)}"`);
     await dialog.accept();
   });
-
   return page;
 }
 
 // ─── Login ────────────────────────────────────────────────────────────────────
 
 async function login(page) {
-  console.log("[Login] Loading portal home...");
+  log("[Login] Loading portal...");
   await page.goto(CONFIG.urls.home, { waitUntil: "networkidle2", timeout: 40000 });
 
-  // Click the "LOG IN TO ACCESS THE PORTAL" button
   await page.evaluate(() => {
-    const els = [...document.querySelectorAll("a, button")];
-    const btn = els.find(
-      (el) =>
-        el.textContent.toUpperCase().includes("LOG IN") ||
-        el.textContent.toUpperCase().includes("LOGIN")
+    const btn = [...document.querySelectorAll("a, button")].find(
+      (el) => el.textContent.toUpperCase().includes("LOG IN") || el.textContent.toUpperCase().includes("LOGIN")
     );
     if (btn) btn.click();
   });
 
   await page.waitForNavigation({ waitUntil: "networkidle2", timeout: 40000 });
-  console.log(`[Login] Redirected to: ${page.url()}`);
+  log(`[Login] On: ${page.url()}`);
 
-  // Fill username
-  await page.waitForSelector('input[id="username"], input[name="username"], input[type="email"]', { timeout: 15000 });
+  await page.waitForSelector('#username, input[name="username"], input[type="email"]', { timeout: 15000 });
   await page.evaluate(() => {
     const f = document.querySelector('#username, input[name="username"], input[type="email"]');
     if (f) { f.value = ""; f.focus(); }
   });
   await page.type('#username, input[name="username"], input[type="email"]', CONFIG.credentials.username, { delay: 60 });
 
-  // Fill password
   await page.evaluate(() => {
     const f = document.querySelector('#password, input[name="password"], input[type="password"]');
     if (f) { f.value = ""; f.focus(); }
   });
   await page.type('#password, input[name="password"], input[type="password"]', CONFIG.credentials.password, { delay: 60 });
 
-  // Submit
   await page.click('button[type="submit"], input[type="submit"]');
   await page.waitForNavigation({ waitUntil: "networkidle2", timeout: 40000 });
 
   if (page.url().includes("iam.esteri.it")) {
     throw new Error("Login failed — wrong credentials or CAPTCHA challenge");
   }
-
-  console.log("[Login] ✅ Logged in successfully");
+  log("[Login] ✅ Success");
 }
 
 // ─── Calendar Check ───────────────────────────────────────────────────────────
 
 async function checkCalendar(page) {
-  console.log("[Calendar] Opening booking calendar...");
+  log("[Calendar] Loading calendar...");
   await page.goto(CONFIG.urls.calendar, { waitUntil: "networkidle2", timeout: 40000 });
   await page.waitForSelector("table", { timeout: 15000 });
 
   const monthText = await page.evaluate(() => {
-    const el = document.querySelector(
-      "table caption, .month-title, h2, [class*='month'], .calendar-nav"
-    );
+    const el = document.querySelector("table caption, .month-title, h2, [class*='month']");
     return el ? el.textContent.trim() : "unknown";
   });
-  console.log(`[Calendar] Month: ${monthText}`);
+  log(`[Calendar] Month: ${monthText}`);
 
-  const available = await page.evaluate((targets) => {
-    const results = [];
-    const cells = document.querySelectorAll("table td");
+  // Dump all calendar cells so we can debug what colours are being seen
+  const allCells = await page.evaluate(() =>
+    [...document.querySelectorAll("table td")].map((td) => ({
+      text: td.textContent.trim(),
+      bg: window.getComputedStyle(td).backgroundColor,
+      cls: [...td.classList].join(" "),
+      hasLink: !!td.querySelector("a"),
+    }))
+  );
 
-    cells.forEach((td) => {
-      const day = parseInt(td.textContent.trim(), 10);
-      if (isNaN(day)) return;
+  const dayCells = allCells.filter((c) => !isNaN(parseInt(c.text, 10)));
+  log(`[Calendar] Day cells detected: ${JSON.stringify(dayCells)}`);
 
-      const isIdeal = targets.ideal.includes(day);
-      const isAcceptable = targets.acceptable.includes(day);
-      if (!isIdeal && !isAcceptable) return;
+  const available = dayCells.filter(({ text, bg, cls, hasLink }) => {
+    const day = parseInt(text, 10);
+    if (!CONFIG.targetDates.ideal.includes(day) && !CONFIG.targetDates.acceptable.includes(day)) return false;
 
-      const hasLink = !!td.querySelector("a");
-      const bg = window.getComputedStyle(td).backgroundColor;
-      const cls = [...td.classList].join(" ").toLowerCase();
+    const rgbMatch = bg.match(/rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/);
+    const isGreen = rgbMatch
+      ? parseInt(rgbMatch[2]) > 100 && parseInt(rgbMatch[2]) > parseInt(rgbMatch[1]) && parseInt(rgbMatch[2]) > parseInt(rgbMatch[3])
+      : false;
+    const isRed = rgbMatch
+      ? parseInt(rgbMatch[1]) > 150 && parseInt(rgbMatch[2]) < 80
+      : false;
+    const hasAvailableClass = /available|green|success|open|free/.test(cls);
+    const hasDisabledClass = /disabled|unavail|closed|full|danger/.test(cls);
 
-      // Green color detection (various green shades used in govt portals)
-      const isGreen = /rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/.test(bg) &&
-        (() => {
-          const [, r, g, b] = bg.match(/rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/);
-          return parseInt(g) > 100 && parseInt(g) > parseInt(r) && parseInt(g) > parseInt(b);
-        })();
+    return (hasLink || isGreen || hasAvailableClass) && !isRed && !hasDisabledClass;
+  }).map(({ text, bg, cls }) => ({
+    day: parseInt(text, 10),
+    priority: CONFIG.targetDates.ideal.includes(parseInt(text, 10)) ? "ideal" : "acceptable",
+    bg,
+    cls,
+  }));
 
-      const hasAvailableClass =
-        cls.includes("available") || cls.includes("green") ||
-        cls.includes("success") || cls.includes("open") || cls.includes("free");
-
-      const isRed = /rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/.test(bg) &&
-        (() => {
-          const [, r, g, b] = bg.match(/rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)/);
-          return parseInt(r) > 150 && parseInt(g) < 80;
-        })();
-
-      const hasDisabledClass =
-        cls.includes("disabled") || cls.includes("unavail") ||
-        cls.includes("closed") || cls.includes("full") || cls.includes("danger");
-
-      const isAvailable = (hasLink || isGreen || hasAvailableClass) && !isRed && !hasDisabledClass;
-
-      if (isAvailable) {
-        results.push({ day, priority: isIdeal ? "ideal" : "acceptable" });
-      }
-    });
-
-    return results;
-  }, CONFIG.targetDates);
-
-  console.log(
-    available.length > 0
+  log(
+    available.length
       ? `[Calendar] 🟢 Available: ${available.map((d) => `May ${d.day}`).join(", ")}`
       : "[Calendar] 🔴 No slots in May 5–14"
   );
 
-  return available;
+  return { available, monthText, allCells: dayCells };
 }
 
 // ─── Booking Form ─────────────────────────────────────────────────────────────
 
 async function bookAppointment(page, day) {
-  console.log(`[Book] Clicking May ${day} on calendar...`);
+  log(`[Book] Selecting May ${day}...`);
 
-  // Click the date cell
   const clicked = await page.evaluate((d) => {
-    const cells = document.querySelectorAll("table td");
-    for (const td of cells) {
+    for (const td of document.querySelectorAll("table td")) {
       if (parseInt(td.textContent.trim(), 10) === d) {
-        const link = td.querySelector("a") || td;
-        link.click();
+        (td.querySelector("a") || td).click();
         return true;
       }
     }
@@ -247,10 +234,8 @@ async function bookAppointment(page, day) {
   if (!clicked) throw new Error(`Could not click May ${day}`);
   await delay(2500);
 
-  // Select the 09:00–13:00 time slot (click the slot if it has capacity > 0)
   const slotSelected = await page.evaluate(() => {
-    const all = [...document.querySelectorAll("*")];
-    for (const el of all) {
+    for (const el of [...document.querySelectorAll("*")]) {
       const t = el.textContent.trim();
       if (t.includes("09:00") && t.includes("13:00") && !t.includes("(0)") && el.children.length < 4) {
         el.click();
@@ -260,237 +245,234 @@ async function bookAppointment(page, day) {
     return false;
   });
 
-  if (!slotSelected) throw new Error("Time slot unavailable or shows (0) capacity");
+  if (!slotSelected) throw new Error("Time slot shows (0) or not found");
   await delay(1000);
 
-  // Click BOOK button on calendar page
   await page.evaluate(() => {
-    const btns = [...document.querySelectorAll("button, a.btn, input[type=submit]")];
-    const book = btns.find((b) => b.textContent.trim().toUpperCase() === "BOOK" || b.textContent.trim().toUpperCase() === "PRENOTA");
+    const book = [...document.querySelectorAll("button, a.btn, input[type=submit]")]
+      .find((b) => ["BOOK", "PRENOTA"].includes(b.textContent.trim().toUpperCase()));
     if (book) book.click();
   });
 
   await page.waitForNavigation({ waitUntil: "networkidle2", timeout: 40000 });
-  console.log(`[Book] On form page: ${page.url()}`);
-
-  // ── Fill the booking form ──
   await page.waitForSelector("select", { timeout: 15000 });
   await delay(1500);
 
-  // Booking Type
-  await selectOption(page, "select:nth-of-type(1)", "Individual");
-  await delay(800);
+  await selectOption(page, "select:nth-of-type(1)", "Individual"); await delay(800);
+  await selectOption(page, "select:nth-of-type(2)", "Study");      await delay(400);
+  await selectOption(page, "select:nth-of-type(3)", "Ordinary");   await delay(400);
+  await selectOption(page, "select:nth-of-type(4)", "No");         await delay(400);
 
-  // Reason for Visit
-  await selectOption(page, "select:nth-of-type(2)", "Study");
-  await delay(400);
-
-  // Passport Type
-  await selectOption(page, "select:nth-of-type(3)", "Ordinary");
-  await delay(400);
-
-  // Minor Children
-  await selectOption(page, "select:nth-of-type(4)", "No");
-  await delay(400);
-
-  // Text fields: Passport Authority + Schengen dates
   await page.evaluate((b) => {
-    const labels = [...document.querySelectorAll("label")];
-    labels.forEach((label) => {
-      const text = label.textContent.toLowerCase();
-      const forId = label.getAttribute("for");
-      const input = forId ? document.getElementById(forId) : label.nextElementSibling;
+    [...document.querySelectorAll("label")].forEach((label) => {
+      const t = label.textContent.toLowerCase();
+      const input = document.getElementById(label.getAttribute("for")) || label.nextElementSibling;
       if (!input || input.tagName === "SELECT") return;
-
-      if (text.includes("issuing") || text.includes("authority")) {
+      if (t.includes("issuing") || t.includes("authority")) {
         input.value = b.issuingAuthority;
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
-      if (text.includes("schengen") || text.includes("entry")) {
+      if (t.includes("schengen") || t.includes("entry")) {
         input.value = b.schengenEntry;
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
-
-    // Fallback by placeholder/name
-    [...document.querySelectorAll('input[type="text"], input:not([type])')].forEach((inp) => {
-      const p = (inp.placeholder + inp.name).toLowerCase();
-      if (p.includes("authority") || p.includes("issuing")) {
-        inp.value = b.issuingAuthority;
-        inp.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      if (p.includes("schengen") || p.includes("entry")) {
-        inp.value = b.schengenEntry;
-        inp.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-    });
   }, CONFIG.booking);
 
-  // Notes
   const textarea = await page.$("textarea");
-  if (textarea) {
-    await textarea.click({ clickCount: 3 });
-    await textarea.type(CONFIG.booking.notes, { delay: 20 });
-  }
+  if (textarea) { await textarea.click({ clickCount: 3 }); await textarea.type(CONFIG.booking.notes, { delay: 20 }); }
 
-  // Privacy Policy checkbox
   await page.evaluate(() => {
-    document.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
-      if (!cb.checked) cb.click();
-    });
+    document.querySelectorAll('input[type="checkbox"]').forEach((cb) => { if (!cb.checked) cb.click(); });
   });
-
   await delay(500);
 
-  // Click FORWARD — dialog auto-dismissed by page.on('dialog')
   const forwarded = await page.evaluate(() => {
-    const btns = [...document.querySelectorAll("button, a.btn, input[type=submit]")];
-    const fwd = btns.find((b) => {
-      const t = b.textContent.trim().toUpperCase();
-      return t === "FORWARD" || t === "AVANTI" || t === "NEXT";
-    });
+    const fwd = [...document.querySelectorAll("button, a.btn, input[type=submit]")]
+      .find((b) => ["FORWARD", "AVANTI", "NEXT"].includes(b.textContent.trim().toUpperCase()));
     if (fwd) { fwd.click(); return true; }
     return false;
   });
 
-  if (!forwarded) throw new Error("Could not find FORWARD button");
-
-  await delay(4000); // wait for dialog + redirect
-
-  console.log(`[Book] Final URL: ${page.url()}`);
-  console.log("[Book] ✅ Booking submitted");
+  if (!forwarded) throw new Error("FORWARD button not found");
+  await delay(4000);
+  log(`[Book] ✅ Done. Final URL: ${page.url()}`);
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 async function selectOption(page, selector, text) {
-  await page.evaluate(
-    (sel, txt) => {
-      document.querySelectorAll(sel).forEach((select) => {
-        const match = [...select.options].find(
-          (o) => o.text.toLowerCase().includes(txt.toLowerCase())
-        );
-        if (match) {
-          select.value = match.value;
-          select.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      });
-    },
-    selector,
-    text
-  );
+  await page.evaluate((sel, txt) => {
+    document.querySelectorAll(sel).forEach((select) => {
+      const match = [...select.options].find((o) => o.text.toLowerCase().includes(txt.toLowerCase()));
+      if (match) { select.value = match.value; select.dispatchEvent(new Event("change", { bubbles: true })); }
+    });
+  }, selector, text);
 }
 
-function delay(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
+function delay(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-function log(msg) {
-  console.log(`[${new Date().toISOString()}] ${msg}`);
-}
+// ─── Core Check ───────────────────────────────────────────────────────────────
 
-// ─── Main Check Function ──────────────────────────────────────────────────────
-
-async function runCheck() {
-  log("════════════════ Starting visa check ════════════════");
-
-  if (!CONFIG.credentials.username || !CONFIG.credentials.password) {
-    log("❌ ITALY_USERNAME or ITALY_PASSWORD not set in environment variables");
-    return;
+async function runCheck(dryRun = false) {
+  if (STATE.running) {
+    log("[Check] Already in progress — skipping");
+    return { skipped: true, reason: "Already running" };
   }
 
-  let browser;
+  STATE.running = true;
+  STATE.totalChecks++;
+  const t0 = Date.now();
+  log(`════ ${dryRun ? "DRY RUN" : "LIVE CHECK"} #${STATE.totalChecks} ════`);
+
+  if (!CONFIG.credentials.username || !CONFIG.credentials.password) {
+    STATE.running = false;
+    return { success: false, error: "Missing ITALY_USERNAME or ITALY_PASSWORD env vars" };
+  }
+
+  let browser, result;
   try {
     browser = await launchBrowser();
     const page = await newPage(browser);
-
     await login(page);
-    const available = await checkCalendar(page);
+    const { available, monthText, allCells } = await checkCalendar(page);
 
-    if (available.length === 0) {
-      log("No slots in target window. Will check again in 30 minutes.");
-      return;
-    }
-
-    // Sort: ideal first, then by earliest date
-    available.sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority === "ideal" ? -1 : 1;
-      return a.day - b.day;
-    });
-
-    const best = available[0];
-    const dateLabel = `May ${best.day}, 2026 (${best.priority} slot)`;
-
-    log(`🎯 Best available date: ${dateLabel}`);
-
-    // Notify via WhatsApp
-    await sendWhatsApp(
-      `🇮🇹 *ITALY VISA SLOT FOUND!*\n\n` +
-        `📅 *Date:* ${dateLabel}\n` +
-        `⏰ *Time:* 09:00 – 13:00\n` +
-        `🏛️ Italian Embassy, Lusaka\n\n` +
-        (CONFIG.autoBook
-          ? `⏳ Attempting to auto-book now...`
-          : `⚠️ AUTO_BOOK is off — book manually now:\nhttps://prenotami.esteri.it/`)
-    );
-
-    if (!CONFIG.autoBook) {
-      log("AUTO_BOOK=false — skipping booking. Notification sent.");
-      return;
-    }
-
-    // Auto-book
-    try {
-      await bookAppointment(page, best.day);
+    if (!available.length) {
+      result = { success: true, slotsFound: false, monthText, allCells, dryRun };
+    } else {
+      available.sort((a, b) => (a.priority !== b.priority ? (a.priority === "ideal" ? -1 : 1) : a.day - b.day));
+      const best = available[0];
+      const dateLabel = `May ${best.day}, 2026 (${best.priority})`;
+      log(`🎯 Best: ${dateLabel}`);
 
       await sendWhatsApp(
-        `✅ *APPOINTMENT BOOKED!*\n\n` +
-          `Your Schengen visa appointment is confirmed!\n\n` +
-          `📅 *Date:* ${dateLabel}\n` +
-          `⏰ *Time:* 09:00 – 13:00\n` +
-          `🏛️ Italian Embassy, Lusaka\n\n` +
-          `Check *${CONFIG.credentials.username}* for confirmation email.\n` +
-          `_Bring all required documents._`
+        `🇮🇹 *ITALY VISA SLOT FOUND!*\n\n📅 *Date:* ${dateLabel}\n⏰ 09:00–13:00\n🏛️ Italian Embassy, Lusaka\n\n` +
+          (CONFIG.autoBook && !dryRun ? `⏳ Auto-booking now...` : `⚠️ Book manually:\nhttps://prenotami.esteri.it/`),
+        dryRun
       );
 
-      log("✅ Booking complete. Exiting — no further checks needed.");
-
-      // Stop the cron — appointment is booked!
-      process.exit(0);
-
-    } catch (bookErr) {
-      log(`❌ Auto-booking failed: ${bookErr.message}`);
-      await sendWhatsApp(
-        `⚠️ *SLOT FOUND — AUTO-BOOK FAILED*\n\n` +
-          `Date: ${dateLabel}\n\n` +
-          `*Book manually RIGHT NOW before it's gone:*\n` +
-          `👉 https://prenotami.esteri.it/\n\n` +
-          `Error: ${bookErr.message}`
-      );
+      if (CONFIG.autoBook && !dryRun) {
+        try {
+          await bookAppointment(page, best.day);
+          await sendWhatsApp(
+            `✅ *BOOKED!*\n\n📅 ${dateLabel}\n⏰ 09:00–13:00\n🏛️ Italian Embassy, Lusaka\n\nCheck ${CONFIG.credentials.username} for confirmation email.`
+          );
+          result = { success: true, slotsFound: true, booked: true, date: dateLabel, dryRun };
+          setTimeout(() => process.exit(0), 2000);
+        } catch (bookErr) {
+          log(`❌ Booking failed: ${bookErr.message}`);
+          await sendWhatsApp(`⚠️ SLOT FOUND — BOOKING FAILED\n\nDate: ${dateLabel}\nBook manually NOW:\nhttps://prenotami.esteri.it/\n\nError: ${bookErr.message}`);
+          result = { success: true, slotsFound: true, booked: false, bookingError: bookErr.message, date: dateLabel, dryRun };
+        }
+      } else {
+        result = { success: true, slotsFound: true, booked: false, note: dryRun ? "Dry run — no booking attempted" : "AUTO_BOOK=false", date: dateLabel, available, dryRun };
+      }
     }
-
   } catch (err) {
-    log(`❌ Fatal error: ${err.message}`);
-    await sendWhatsApp(
-      `🔴 *Visa Checker Error*\n\nError: ${err.message}\n\nCheck Railway logs.`
-    ).catch(() => {});
+    log(`❌ ${err.message}`);
+    await sendWhatsApp(`🔴 Visa Checker Error\n\n${err.message}`, dryRun);
+    result = { success: false, error: err.message, dryRun };
   } finally {
     if (browser) await browser.close().catch(() => {});
-    log("════════════════ Check complete ════════════════");
+    STATE.running = false;
+    STATE.lastCheck = new Date().toISOString();
+    STATE.lastResult = result;
+    log(`════ Done in ${((Date.now() - t0) / 1000).toFixed(1)}s ════`);
   }
+  return result;
 }
+
+// ─── HTTP Server ──────────────────────────────────────────────────────────────
+
+function nextCronTime() {
+  const now = new Date();
+  const next = new Date(now);
+  const m = now.getMinutes();
+  next.setMinutes(m < 30 ? 30 : 60, 0, 0);
+  if (m >= 30) next.setHours(next.getHours() + 1);
+  return next.toISOString();
+}
+
+const server = http.createServer(async (req, res) => {
+  const rawUrl = req.url || "/";
+  const path = rawUrl.split("?")[0];
+  const query = Object.fromEntries(new URLSearchParams(rawUrl.includes("?") ? rawUrl.split("?")[1] : ""));
+
+  if (path === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ status: "ok", uptime: process.uptime() }));
+  }
+
+  if (path === "/") {
+    const last = STATE.lastResult ? `<pre>${JSON.stringify(STATE.lastResult, null, 2)}</pre>` : "<p>No check run yet.</p>";
+    res.writeHead(200, { "Content-Type": "text/html" });
+    return res.end(`<!DOCTYPE html><html><head><meta charset="UTF-8">
+<title>🇮🇹 Visa Checker</title>
+<style>
+  body{font-family:monospace;max-width:680px;margin:40px auto;padding:0 20px;background:#0f0f0f;color:#e0e0e0}
+  h1{color:#4fc3f7} .card{background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:16px;margin:16px 0}
+  .lbl{color:#888;font-size:.8em;margin-top:8px} .val{color:#fff}
+  .green{color:#66bb6a}.yellow{color:#ffa726}.red{color:#ef5350}
+  a.btn{display:inline-block;margin:6px 6px 6px 0;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:bold}
+  .b1{background:#1565c0;color:#fff}.b2{background:#2e2e2e;color:#ccc}
+  pre{background:#111;padding:12px;border-radius:6px;overflow-x:auto;font-size:.78em;color:#aaa;white-space:pre-wrap}
+</style></head><body>
+<h1>🇮🇹 Italy Visa Checker</h1>
+<div class="card">
+  <div class="lbl">Status</div><div class="val ${STATE.running ? "yellow" : "green"}">${STATE.running ? "⏳ Running..." : "✅ Idle"}</div>
+  <div class="lbl">Checks run</div><div class="val">${STATE.totalChecks}</div>
+  <div class="lbl">Last check</div><div class="val">${STATE.lastCheck || "—"}</div>
+  <div class="lbl">Next scheduled</div><div class="val">${nextCronTime()}</div>
+  <div class="lbl">AUTO_BOOK</div><div class="val ${CONFIG.autoBook ? "green" : "yellow"}">${CONFIG.autoBook ? "✅ ON" : "⚠️ OFF"}</div>
+</div>
+<div class="card"><div class="lbl">Last result</div>${last}</div>
+<div class="card">
+  <div class="lbl">Manual triggers</div>
+  <a class="btn b1" href="/check">▶ Run Full Check</a>
+  <a class="btn b2" href="/check?dry=1">🧪 Dry Run (no WhatsApp / no booking)</a>
+</div>
+${STATE.running ? "<script>setTimeout(()=>location.reload(),5000)</script>" : ""}
+</body></html>`);
+  }
+
+  if (path === "/check") {
+    const dryRun = query.dry === "1";
+    log(`[HTTP] Manual trigger — dryRun=${dryRun}`);
+
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Running...</title>
+<style>body{font-family:monospace;max-width:680px;margin:40px auto;padding:0 20px;background:#0f0f0f;color:#e0e0e0}
+h1{color:#4fc3f7}pre{background:#111;padding:14px;border-radius:6px;overflow-x:auto;white-space:pre-wrap;font-size:.8em;color:#aaa}
+.green{color:#66bb6a}.red{color:#ef5350}.yellow{color:#ffa726}a{color:#4fc3f7}</style></head><body>
+<h1>${dryRun ? "🧪 Dry Run" : "▶ Live Check"}</h1>
+<p>${dryRun ? "Login + calendar scan only. No WhatsApp. No booking." : "Full check with WhatsApp notification and auto-booking."}</p>
+<p>⏳ Running — takes ~60 seconds. Watch Railway logs for real-time output.</p>`);
+
+    try {
+      const result = await runCheck(dryRun);
+      const col = result.success ? (result.slotsFound ? "green" : "yellow") : "red";
+      res.write(`<h2 class="${col}">Result</h2><pre>${JSON.stringify(result, null, 2)}</pre>`);
+    } catch (err) {
+      res.write(`<h2 class="red">Error</h2><pre>${err.message}</pre>`);
+    }
+
+    res.write(`<p><a href="/">← Dashboard</a></p></body></html>`);
+    return res.end();
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain" });
+  res.end("Not found. Try /, /check, or /check?dry=1");
+});
+
+server.listen(CONFIG.port, () => log(`🌐 Server on port ${CONFIG.port}`));
 
 // ─── Scheduler ────────────────────────────────────────────────────────────────
 
-// Check immediately on startup
-runCheck();
+runCheck(false); // immediate check on startup
 
-// Then every 30 minutes
 cron.schedule("*/30 * * * *", () => {
-  runCheck();
+  log("[Cron] Scheduled trigger");
+  runCheck(false);
 });
 
-log("🚀 Italy Visa Checker running. Checking every 30 minutes.");
-log(`   AUTO_BOOK = ${CONFIG.autoBook}`);
-log(`   Notify: ${CONFIG.whatsapp.to}`);
-log(`   Target: May 5–14, 2026`);
+log("🚀 Started. Endpoints: /  /check  /check?dry=1  /health");
